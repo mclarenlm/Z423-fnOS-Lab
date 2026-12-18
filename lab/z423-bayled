@@ -1,0 +1,152 @@
+# Offline reference for Z423 E2.005. No direct service entrypoint.
+if __name__ == '__main__':
+    raise SystemExit('Offline reference only. Use run_tests.py on your computer.')
+"""Z423 E2 chassis disk indicators. No disk access. Defer to fan control."""
+import fcntl,json,os,re,signal,sys,time
+from pathlib import Path as P
+PCI=P('/sys/bus/pci/devices/0000:09:00.0')
+IO=P('/sys/kernel/debug/ec/ec0/io')
+ENABLE=P('/sys/module/ec_sys/parameters/write_support')
+RUN=P('/run/z423-bayled')
+MARK=RUN/'writer'
+MAP={4:0x51,3:0x52,2:0x53,1:0x54}  # four slots verified individually on one unit
+ACTIVITY=True
+OFF,GREEN,FLASH=0,1,4
+
+def read(p):return P(p).read_text().strip()
+def must(value,msg):
+    if not value: raise RuntimeError(msg)
+
+def check_host():
+    must(read('/sys/class/dmi/id/bios_version')=='E.Z423_E2.AM..005','unsupported BIOS')
+    must('AMD Ryzen 7 5825U' in read('/proc/cpuinfo'),'unsupported CPU')
+    must(read(PCI/'vendor')=='0x197b' and read(PCI/'device')=='0x0585','SATA controller mismatch')
+
+def window():
+    # The dual-fan guard publishes AFTER polling + applying any fan changes every 5 s.
+    try:
+        a=json.loads(read('/run/z423-casefan/status.json'))
+        age=time.time()-a['time']
+        return (a['version']=='dual-1' and .22<age<3.9 and
+                not any(a[k] for k in ('fault','error','hot','blind','low','boost')) and
+                all(a[k+'_target']==a[k+'_pwm'] and not a[k+'_write_errors'] for k in ('cpu','case')) and
+                read(ENABLE)=='N')
+    except (OSError,KeyError,TypeError,ValueError):
+        return False
+
+def drives(root=P('/sys/block'),pci=PCI):
+    found={}
+    base=pci.resolve(strict=True)
+    for d in root.glob('sd*'):
+        if not re.fullmatch('sd[a-z]+',d.name):
+            continue
+        try:
+            real=d.resolve(strict=True)
+            rel=real.relative_to(base) if real.is_relative_to(base) else None
+            if not rel or not re.fullmatch(r'ata[0-9]+',rel.parts[0]):
+                continue
+            ata=rel.parts[0]
+            port=int(read(pci/ata/'ata_port'/ata/'port_no'))
+            if port not in MAP:
+                continue
+            seq=read(real/'diskseq')
+            vals=[int(s) for s in read(real/'stat').split()]
+            must(len(vals)>=9,'unexpected stat')
+            must(port not in found,'ambiguous port')
+            found[port]=(d.name,seq,vals[0]+vals[4],vals[8])
+        except FileNotFoundError:
+            continue
+    return found
+
+class Indication:
+    def __init__(self):
+        self.previous={}
+        self.until={}
+    def targets(self,now,disks):
+        out={}
+        for port,addr in MAP.items():
+            item=disks.get(port)
+            prev=self.previous.get(port)
+            if item is None:
+                self.until.pop(port,None)
+                out[addr]=OFF
+                continue
+            if prev is None or item[:2]!=prev[:2]:
+                self.until.pop(port,None)
+            elif ACTIVITY and (item[2]>prev[2] or item[3]>0):
+                self.until[port]=now+2.5
+            out[addr]=FLASH if self.until.get(port,0)>now else GREEN
+        self.previous=disks.copy()
+        return out
+
+def release():
+    if MARK.exists():
+        ENABLE.write_text('N\n')
+        must(read(ENABLE)=='N','write switch still on')
+        MARK.unlink()
+
+def read_lamps():
+    with IO.open('rb',buffering=0) as f:
+        raw=os.pread(f.fileno(),4,0x51)
+    must(len(raw)==4,'short LED read')
+    return dict(enumerate(raw,0x51))
+
+def apply(addr,value):
+    must(addr in range(0x51,0x55) and value in (OFF,GREEN,FLASH),'lamp boundary')
+    if not window():
+        return False
+    with IO.open('r+b',buffering=0) as f:
+        old=os.pread(f.fileno(),1,addr)
+        if old==bytes([value]):
+            return True
+        if old not in (bytes([OFF]),bytes([GREEN]),bytes([FLASH])):
+            return False  # leave unfamiliar warnings intact
+        mask=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
+        try:
+            if not window():return False
+            MARK.touch(exist_ok=False)
+            try:
+                ENABLE.write_text('Y\n')
+                must(os.pwrite(f.fileno(),bytes([value]),addr)==1,'short LED write')
+            finally:
+                release()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK,mask)
+        must(os.pread(f.fileno(),1,addr)==bytes([value]),'LED readback mismatch')
+    return True
+
+def publish(data):
+    tmp=RUN/'status.new'
+    tmp.write_text(json.dumps(data)+'\n')
+    tmp.replace(RUN/'status.json')
+
+def run():
+    lock=(RUN/'lock').open('a')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    release()
+    indicators=Indication()
+    actual={}
+    verify=report=0
+    last=None
+    count=0
+    while True:
+        now=time.monotonic()
+        disks=drives()
+        wanted=indicators.targets(now,disks)
+        if (now>=verify or actual!=wanted) and window():
+            if now>=verify:
+                actual=read_lamps()
+                verify=now+30
+            for addr,val in wanted.items():
+                if actual.get(addr)!=val and apply(addr,val):
+                    actual[addr]=val
+                    count+=1
+        state=dict(disks={MAP[k]-80:v[0] for k,v in disks.items()},
+                   requested=[wanted[i] for i in range(81,85)],
+                   lamps=[actual.get(i) for i in range(81,85)],
+                   pending=(wanted!=actual),commands=count)
+        if state!=last or now>=report:
+            publish(dict(time=time.time(),**state))
+            report=now+5
+            last=state
+        time.sleep(.35)

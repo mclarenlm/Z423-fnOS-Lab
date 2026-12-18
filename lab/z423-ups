@@ -1,0 +1,216 @@
+# Offline reference for Z423 E2.005. No direct service entrypoint.
+if __name__ == '__main__':
+    raise SystemExit('Offline reference only. Use run_tests.py on your computer.')
+"""Z423 ACPI mains and battery monitor. Only --run under the installed unit can act."""
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import time
+
+AC = Path('/sys/class/power_supply/ADP1')
+BAT = Path('/sys/class/power_supply/BAT0')
+STATUS = Path('/run/z423-ups/status.json')
+LOG = Path('/var/lib/z423-ups/events.log')
+POWER_OFF = ('/usr/bin/systemctl', '--no-block', '--no-ask-password', 'poweroff')
+POLL = 2
+MAX_GAP = 7
+
+def read(path):
+    try:
+        return path.read_text(encoding='ascii').strip()
+    except (OSError, UnicodeError):
+        return None
+
+def integer(path, maximum=10**10):
+    s = read(path)
+    if s and len(s) <= 12 and s.isdecimal() and int(s) <= maximum:
+        return int(s)
+    return None
+
+def sample():
+    # Read AC on both sides of the battery reads. Inconsistent samples cannot trip.
+    ac = integer(AC/'online', 1)
+    present = integer(BAT/'present', 1)
+    status = read(BAT/'status')
+    level = read(BAT/'capacity_level')
+    pct = integer(BAT/'capacity', 100)
+    energy = integer(BAT/'energy_now')
+    full = integer(BAT/'energy_full')
+    if pct is None and full and energy is not None and energy <= full:
+        pct = round(100 * energy / full, 1)
+    if read(AC/'type') != 'Mains' or integer(AC/'online', 1) != ac:
+        ac = None
+    if read(BAT/'type') != 'Battery':
+        present = None
+    return dict(ac=ac, present=present, status=status, percent=pct,
+                level=level, energy_uwh=energy, full_uwh=full)
+
+def condition(s):
+    if s['ac'] is None:
+        return 'ac-unknown'
+    if s['present'] != 1:
+        return 'battery-missing'
+    if s['ac'] == 1:
+        if s['status'] == 'Discharging':
+            return 'conflict'
+        return 'mains' if s['status'] in ('Charging','Full','Not charging') else 'status-unknown'
+    if s['status'] != 'Discharging':
+        return 'discharge-unconfirmed'
+    return 'on-battery'
+
+class Policy:
+    def __init__(self, delay=60, low_pct=25, low_delay=10):
+        if not (10 <= low_delay <= delay <= 600 and 5 <= low_pct <= 60):
+            raise ValueError('invalid UPS thresholds')
+        self.delay = delay
+        self.low_pct = low_pct
+        self.low_delay = low_delay
+        self.last = None
+        self.reset()
+
+    def reset(self):
+        self.since = self.low_since = self.retry_at = None
+        self.sent = False
+
+    def step(self, s, now):
+        state = condition(s)
+        if self.last is not None and not 0 <= now - self.last <= MAX_GAP:
+            self.reset()
+        self.last = now
+        if state != 'on-battery':
+            self.reset()
+            return state, None
+        if self.since is None:
+            self.since = now
+        low = ((s['percent'] is not None and s['percent'] <= self.low_pct)
+               or s['level'] in ('Low', 'Critical'))
+        if low and self.low_since is None:
+            self.low_since = now
+        elif not low:
+            self.low_since = None
+        due = self.since + self.delay
+        if low:
+            due = min(due, self.low_since + self.low_delay)
+        if self.sent:
+            return 'requested', None
+        if self.retry_at is not None:
+            due = max(due, self.retry_at)
+        return ('battery-low' if low else state), max(0, round(due-now, 3))
+
+def confirm(policy, state, reader, clock):
+    # Extra independent sample immediately before dispatch, even at low charge.
+    if state[1] == 0:
+        s = reader()
+        return s, policy.step(s, clock())
+    return None, state
+
+def notify(text):
+    address = os.getenv('NOTIFY_SOCKET')
+    if not address:
+        raise RuntimeError('requires a systemd notify socket')
+    if address.startswith('@'):
+        address = '\0' + address[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(2)
+        sock.sendto(text.encode(), address)
+
+def make_logger():
+    log = logging.getLogger('z423-ups')
+    log.setLevel(logging.INFO)
+    log.addHandler(logging.StreamHandler(sys.stdout))
+    try:
+        handler = RotatingFileHandler(LOG, maxBytes=262144, backupCount=2, encoding='utf-8')
+        handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s',
+                                               datefmt='%Y-%m-%dT%H:%M:%S%z'))
+        log.addHandler(handler)
+    except OSError:
+        log.exception('Event file unavailable, using journal')
+    return log
+
+def write_status(data):
+    temp = STATUS.with_suffix('.part')
+    temp.write_text(json.dumps(data, sort_keys=True)+'\n', encoding='ascii')
+    temp.replace(STATUS)
+
+def dispatch(armed, run):
+    if not armed:
+        return 'dry-run'
+    try:
+        result = run(POWER_OFF, timeout=8, check=False, stdin=subprocess.DEVNULL)
+        return 'submitted' if result.returncode == 0 else 'failed'
+    except (OSError, subprocess.TimeoutExpired):
+        return 'failed'
+
+def monitor(armed, policy):
+    log = make_logger()
+    revision = 'armed' if armed else 'observe'
+    log.info('starting mode=%s delay=%ds low=%d%% low_delay=%ds poll=%ds',
+             revision, policy.delay, policy.low_pct, policy.low_delay, POLL)
+    last_state, ready, last_io_warn = None, False, None
+    while True:
+        s = sample()
+        now = time.monotonic()
+        if policy.last is not None and now-policy.last > MAX_GAP:
+            log.warning('sample gap %.1fs, resetting outage timers', now-policy.last)
+        verdict = policy.step(s, now)
+        updated, (state, left) = confirm(policy, verdict, sample, time.monotonic)
+        if updated is not None:
+            s = updated
+        summary = ('mode=%s state=%s ac=%s present=%s battery=%s percent=%s remaining_s=%s'
+                   % (revision, state, s['ac'], s['present'], s['status'], s['percent'], left))
+        if state != last_state:
+            level = logging.INFO if state in ('mains','requested') else logging.WARNING
+            log.log(level, '%s -> %s', last_state or 'start', summary)
+            last_state = state
+        data = dict(s, mode=revision, state=state, remaining_s=left,
+                    monotonic_s=now, delay_s=policy.delay,
+                    low_percent=policy.low_pct, low_delay_s=policy.low_delay)
+        try:
+            write_status(data)
+        except OSError as err:
+            if last_io_warn is None or now-last_io_warn > 300:
+                log.error('Cannot write volatile status: %s', err)
+                last_io_warn = now
+        notify(('' if ready else 'READY=1\n') + 'WATCHDOG=1\nSTATUS=' + summary)
+        ready = True
+        if left == 0:
+            log.warning('outage timer elapsed, rechecking immediately before action')
+            # The status file and journal can block, so recheck after logging too.
+            _, final = confirm(policy, (state, left), sample, time.monotonic)
+            if final[1] != 0:
+                log.warning('action cancelled during final check, state=%s', final[0])
+                time.sleep(POLL)
+                continue
+            result = dispatch(armed, subprocess.run)
+            if result == 'failed':
+                log.error('shutdown request failed, retry in 10s if outage persists')
+                policy.retry_at = time.monotonic() + 10
+            else:
+                policy.sent = True
+                log.info('poweroff result=%s', result)
+        time.sleep(POLL)
+
+def main():
+    if sys.argv[1:] in ([], ['--status']):
+        print('Sample:', json.dumps(sample(), sort_keys=True))
+        try:
+            info = json.loads(STATUS.read_text(encoding='ascii'))
+            age = time.monotonic()-info.pop('monotonic_s')
+            print('Monitor:', json.dumps(info,sort_keys=True), 'age=%.1fs' % age)
+            return 0 if 0 <= age < 12 else 2
+        except (OSError, ValueError, KeyError):
+            print('Monitor status unavailable')
+            return 2
+    if sys.argv[1:] != ['--run'] or os.geteuid()!=0 or not os.getenv('NOTIFY_SOCKET'):
+        sys.exit('Use --status. Only the systemd unit can run the monitor.')
+    mode = os.environ['UPS_MODE']
+    if mode not in ('observe','armed'):
+        sys.exit('Invalid UPS_MODE')
+    policy = Policy(int(os.environ['UPS_DELAY_SEC']), int(os.environ['UPS_LOW_PCT']),
+                    int(os.environ['UPS_LOW_SEC']))
+    monitor(mode == 'armed', policy)

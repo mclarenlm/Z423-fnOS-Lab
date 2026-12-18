@@ -1,0 +1,291 @@
+# Offline reference for Z423 E2.005. No direct service entrypoint.
+if __name__ == '__main__':
+    raise SystemExit('Offline reference only. Use run_tests.py on your computer.')
+"""Z423 E2.005 dual fan control. One boot mode request. No disk power or UPS commands."""
+import fcntl, json, os, signal, socket, subprocess, sys, time
+from pathlib import Path as P
+
+IO = P('/sys/kernel/debug/ec/ec0/io')
+ENABLE = P('/sys/module/ec_sys/parameters/write_support')
+RUN = P('/run/z423-casefan')
+MARK = RUN / 'writer'
+LIMIT = {'k10temp':(75,85),'nvme':(65,75),'drivetemp':(48,55)}
+def require(ok,msg):
+    if not ok:
+        raise RuntimeError(msg)
+
+def identify():
+    require(P('/sys/class/dmi/id/bios_version').read_text().strip()=='E.Z423_E2.AM..005','BIOS mismatch: no EC access')
+    require('AMD Ryzen 7 5825U' in P('/proc/cpuinfo').read_text(),'CPU mismatch')
+
+def release():
+    if MARK.exists():
+        ENABLE.write_text('N\n')
+        require(ENABLE.read_text().strip()=='N','EC write access still enabled')
+        MARK.unlink()
+
+
+# Only the two empirically verified fan PWM and tachometer pairs.
+FANS = {'case':(0x5c,0x5e,450), 'cpu':(0x69,0x6b,800)}
+STEPS = (60,70,80,90,100)
+CURVES = {'cpu':{'k10temp':(45,55,65,75)},
+          'case':{'k10temp':(50,60,70,75),'nvme':(50,55,60,65),'drivetemp':(36,40,44,48)}}
+def getreg(f,reg,n):
+    raw=os.pread(f.fileno(),n,reg)
+    require(len(raw)==n,'short EC read')
+    return int.from_bytes(raw,'big')
+
+def command(name,pwm):
+    addr=FANS[name][0]
+    require(pwm in STEPS or (name=='cpu' and pwm==50),'invalid duty')
+    require(ENABLE.read_text().strip()=='N','EC write access already enabled by other process')
+    with IO.open('r+b',buffering=0) as f:
+        old=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
+        try:
+            MARK.touch(exist_ok=False)
+            try:
+                ENABLE.write_text('Y\n')
+                require(os.pwrite(f.fileno(),bytes([pwm]),addr)==1,'EC short write')
+            finally:
+                release()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK,old)
+        require(getreg(f,addr,1)==pwm,'PWM verification failed')
+    print(name,'PWM command verified',pwm)
+
+def sample(name):
+    addr,tach,_=FANS[name]
+    with IO.open('rb',buffering=0) as f:
+        return getreg(f,addr,1),getreg(f,tach,2)
+
+def temperatures():
+    values={}
+    for h in P('/sys/class/hwmon').glob('hwmon*'):
+        try:
+            name=(h/'name').read_text().strip()
+            if name not in LIMIT:
+                continue
+            t=int((h/'temp1_input').read_text())/1000
+            if -10<=t<=130 and (name!='k10temp' or t>0):
+                values[name]=max(t,values.get(name,-20))
+        except (OSError,ValueError):
+            pass
+    return values
+
+def demand(name,temps,margin=0):
+    # Low-temperature CPU only. Missing Tctl never requests reduced cooling.
+    if name=='cpu' and temps.get('k10temp',100)+margin<40:
+        return 50
+    duty=60
+    for sensor,levels in CURVES[name].items():
+        if sensor in temps:
+            duty=max(duty,STEPS[sum(temps[sensor]+margin>=t for t in levels)])
+    return duty
+
+class Guard:
+    """Five second ticks. Escalations preempt the downshift delay."""
+    def __init__(self):
+        self.ticks=self.blind=self.hot=self.coast=0
+        self.low={k:0 for k in FANS}
+        self.cool={k:0 for k in FANS}
+        self.goal={k:60 for k in FANS}
+        self.fail={k:0 for k in FANS}
+        self.previous={}
+    def step(self,readings,temps):
+        self.ticks+=1
+        lost='k10temp' not in temps
+        for k,(pwm,rpm) in readings.items():
+            lost |= pwm is None or pwm>100 or rpm is None
+            low=rpm is not None and not FANS[k][2]<=rpm<10000
+            self.low[k]=self.low[k]+1 if low else 0
+            if self.ticks==1 and pwm is not None and pwm<=100:
+                self.goal[k]=next(s for s in STEPS if s>=pwm)
+        warm=any(t>=LIMIT[k][0] for k,t in temps.items())
+        danger=any(t>=LIMIT[k][1] for k,t in temps.items())
+        self.blind=self.blind+1 if lost else 0
+        self.hot=self.hot+1 if danger else 0
+        if warm or max(self.low.values())>=3 or self.blind>=3 or any(self.fail.values()):
+            self.coast=12
+        elif not lost and not any(self.low.values()) and all(t<LIMIT[k][0]-4 for k,t in temps.items()):
+            self.coast=max(0,self.coast-1)
+        for k in FANS:
+            need=100 if self.coast else demand(k,temps)
+            # Kick both fans for two ticks at startup; stay above the validated floor.
+            if self.ticks<=2:
+                need=max(70,need)
+            if need>=self.goal[k]:
+                self.cool[k]=0
+                self.goal[k]=need
+            elif not lost and not any(self.low.values()) and demand(k,temps,4)<self.goal[k]:
+                self.cool[k]+=1
+                if self.cool[k]>=3:
+                    self.goal[k]=max(need,demand(k,temps,4))
+                    self.cool[k]=0
+            else:
+                self.cool[k]=0
+        cause=''
+        if self.hot>=4:
+            cause='critical temperature'
+        elif max(self.low.values())>=7:
+            cause=max(self.low,key=self.low.get)+' fan stall'
+        elif self.blind>=13:
+            cause='loss of monitoring'
+        elif max(self.fail.values())>=4:
+            cause='repeated fan control failure'
+        return self.goal.copy(),cause
+    def apply(self,readings,targets,now,errors):
+        for k,duty in targets.items():
+            pwm,_=readings[k]
+            if pwm is None or pwm>100:
+                continue
+            if pwm==duty:
+                self.fail[k]=0
+                continue
+            last,prev=self.previous.get(k,(-100,0))
+            if now-last<15 and duty==prev:
+                continue
+            self.previous[k]=(now,duty)
+            try:
+                command(k,duty)
+                self.fail[k]=0
+            except (OSError,RuntimeError) as e:
+                self.fail[k]+=1
+                errors.append(k+': '+str(e))
+                print('command failed:',errors[-1])
+
+def notify(msg):
+    path=os.environ.get('NOTIFY_SOCKET')
+    if path:
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as s:
+            s.connect('\0'+path[1:] if path.startswith('@') else path)
+            s.send(msg.encode())
+
+# Run before READY. Never poll the mode register or touch the SATA/UPS controls.
+def boot_allowed():
+    host=P('/sys/bus/pci/devices/0000:05:00.0')
+    return (time.monotonic()<180
+            and (host/'driver_override').read_text().strip()=='none'
+            and not (host/'driver').is_symlink()
+            and P('/sys/class/power_supply/ADP1/online').read_text().strip()=='1'
+            and 0<temperatures().get('k10temp',0)<75)
+
+def mode_once():
+    done=RUN/'mode-ok'
+    if done.exists():
+        return 'previous'
+    require(not (RUN/'attempted').exists(),'earlier incomplete mode attempt')
+    require(boot_allowed(),'startup, AC, temperature or isolation check failed')
+    require(ENABLE.read_text().strip()=='N' and not MARK.exists(),'EC busy')
+    with IO.open('r+b',buffering=0) as f:
+        (RUN/'attempted').touch(exist_ok=False)
+        mode=getreg(f,0x59,1)
+        require(mode in (0x03,0x0b),'unknown mode %#x'%mode)
+        if mode==0x03:
+            MARK.touch(exist_ok=False)
+            try:
+                ENABLE.write_text('Y\n')
+                require(os.pwrite(f.fileno(),b'\x0b',0x59)==1,'short mode write')
+            finally:
+                release()
+        return 'requested' if mode==3 else 'already-set'
+
+def spin_both(duty):
+    errors=[]
+    for name in ('cpu','case'):
+        try:
+            release()
+            command(name,duty)
+        except (OSError,RuntimeError) as exc:
+            errors.append(name+': '+str(exc))
+    if errors:
+        print('spin command error',errors)
+    return not errors
+
+def confirm_spin(duty):
+    consecutive=0
+    for _ in range(10):
+        time.sleep(0.5)
+        try:
+            cpu,r=sample('cpu')
+            case,s=sample('case')
+            t=temperatures().get('k10temp',0)
+            if t>=75 and duty!=100:
+                return False
+            good=(cpu==case==duty and 1800<=r<10000 and 800<=s<10000 and 0<t<85)
+            consecutive=consecutive+1 if good else 0
+            if consecutive>=2:
+                print('dual fan start verified',duty,'CPU',r,'case',s,'Tctl',t)
+                return True
+        except (RuntimeError,OSError,ValueError):
+            consecutive=0
+    return False
+
+def prepare_fans():
+    # On an interrupted transition never repeat the mode command. Reassert cooling.
+    duty=70 if 0<temperatures().get('k10temp',0)<75 else 100
+    old=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
+    try:
+        try:
+            mode=mode_once()
+        except (OSError,RuntimeError,ValueError) as exc:
+            print('mode not confirmed:',exc)
+            mode='unverified'
+        started=spin_both(duty)
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK,old)
+    print('EC startup:',mode)
+    if mode!='unverified' and started and confirm_spin(duty):
+        (RUN/'mode-ok').touch()
+        return mode,''
+    print('startup not confirmed, attempting full cooling')
+    if spin_both(100) and confirm_spin(100) and mode!='unverified':
+        (RUN/'mode-ok').touch()
+        return mode,''
+    return mode,'fan startup unverified; automatic bay power blocked'
+
+def run():
+    lock=(RUN/'lock').open('a')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    release()
+    (RUN/'status.json').unlink(missing_ok=True)
+    mode,start_error=prepare_fans()
+    guard=Guard()
+    stopping=False
+    while True:
+        errors=[start_error] if start_error else []
+        readings={}
+        for k in FANS:
+            try:
+                release()
+                readings[k]=sample(k)
+            except (OSError,RuntimeError) as e:
+                readings[k]=(None,None)
+                errors.append(k+': '+str(e))
+        temps=temperatures()
+        if start_error:
+            guard.coast=12
+        targets,cause=guard.step(readings,temps)
+        if not stopping:
+            guard.apply(readings,targets,time.monotonic(),errors)
+        error='; '.join(errors)
+        data=dict(version='dual-1',profile='cpu50',ec_start=mode,spin_verified=not start_error,time=time.time(),target=targets['case'],temps=temps,
+                  low=max(guard.low.values()),blind=guard.blind,hot=guard.hot,
+                  boost=guard.coast,fault=cause,error=error)
+        for k,(pwm,rpm) in readings.items():
+            data[k+'_rpm']=rpm
+            data[k+'_pwm']=pwm
+            data[k+'_target']=targets[k]
+            data[k+'_low']=guard.low[k]
+            data[k+'_write_errors']=guard.fail[k]
+        tmp=RUN/'status.new'
+        tmp.write_text(json.dumps(data)+'\n')
+        tmp.replace(RUN/'status.json')
+        notify('READY=1\nWATCHDOG=1\nSTATUS=case {} RPM -> {}%, CPU {} RPM -> {}% {} {}'.format(
+                data['case_rpm'],targets['case'],data['cpu_rpm'],targets['cpu'],cause,error))
+        if cause and not stopping:
+            print('requesting orderly poweroff:',data)
+            try:
+                stopping=subprocess.run(['/usr/bin/systemctl','--no-block','poweroff'],timeout=8).returncode==0
+            except (OSError,subprocess.TimeoutExpired) as e:
+                print('poweroff failed',e)
+        time.sleep(5)

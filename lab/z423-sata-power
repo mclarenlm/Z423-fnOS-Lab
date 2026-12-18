@@ -1,0 +1,121 @@
+# Offline reference for Z423 E2.005. No direct service entrypoint.
+if __name__ == '__main__':
+    raise SystemExit('Offline reference only. Use run_tests.py on your computer.')
+"""One boot attempt on the tested Z423 E2.005. No mode changes or power-off path."""
+import json, os, signal, subprocess, sys, time
+from pathlib import Path as P
+
+SYS = P('/sys')
+RUN = P('/run')
+STATE = RUN/'z423-sata-power'
+EC = SYS/'kernel/debug/ec/ec0/io'
+EN = SYS/'module/ec_sys/parameters/write_support'
+PCI = SYS/'bus/pci/devices/0000:09:00.0'
+EMMC = SYS/'bus/pci/devices/0000:05:00.0'
+UNITS = ['z423-'+n+'.service' for n in ('casefan','ups','emmc-guard','bayled')]
+def require(ok,msg):
+    if not ok:
+        raise RuntimeError(msg)
+def text(p):
+    return p.read_text().strip()
+def status(n):
+    return json.loads(text(RUN/('z423-'+n)/'status.json'))
+def hardware():
+    require(text(SYS/'class/dmi/id/bios_version')=='E.Z423_E2.AM..005'
+            and 'AMD Ryzen 7 5825U' in text(P('/proc/cpuinfo')), 'unexpected board')
+    require((text(PCI/'vendor'),text(PCI/'device'))==('0x197b','0x0585')
+            and (PCI/'driver').resolve(strict=True).name=='ahci','controller mismatch')
+    require(text(EMMC/'driver_override')=='none' and not (EMMC/'driver').is_symlink(),
+            'factory storage not isolated')
+def links():
+    paths = list((SYS/'class/ata_link').iterdir())
+    parent = PCI.resolve(strict=True)
+    require(len(paths)==5 and all(parent in p.resolve(strict=True).parents for p in paths),
+            'unexpected SATA topology')
+    return [text(p/'sata_spd') for p in paths]
+def supply():
+    with EC.open('rb',buffering=0) as f:
+        v = os.pread(f.fileno(),1,0x58)
+        require(len(v)==1,'EC read failed')
+        return v[0]
+def decide(v,busy):
+    if v==0xff:
+        return 'already powered'
+    require(v==0xf0,'unexpected EC state, refusing to write')
+    require(not busy,'storage present or SATA link active, refusing to write')
+    return 'eligible'
+def inspect():
+    speeds=links()
+    busy=any(s!='<unknown>' for s in speeds) or any(p.name.startswith('sd') for p in (SYS/'block').iterdir())
+    return decide(supply(),busy)
+def services():
+    r=subprocess.run(['/usr/bin/systemctl','is-active',*UNITS],capture_output=True,
+                     text=True,timeout=3)
+    require(r.stdout.split()==['active']*len(UNITS),'protection not active')
+def healthy(a,u,d,now,mono):
+    return (a['version']=='dual-1' and 0.4<now-a['time']<3.0
+            and not any(a[k] for k in ('low','hot','blind','boost','fault','error',
+                                       'case_write_errors','cpu_write_errors'))
+            and (a['case_rpm'] or 0)>=450 and (a['cpu_rpm'] or 0)>=800
+            and 0<a['temps'].get('k10temp',100)<60 and a['temps'].get('nvme',100)<65
+            and all(a[n+'_pwm']==a[n+'_target'] for n in ('cpu','case'))
+            and u['mode']=='armed' and u['state']=='mains' and u['ac']==u['present']==1
+            and 0<=mono-u['monotonic_s']<15
+            and 0<=now-d['time']<10 and not d['disks'] and not d['pending'] and d['lamps']==[0]*4)
+def sample():
+    a,u,d = (status(n) for n in ('casefan','ups','bayled'))
+    if (healthy(a,u,d,time.time(),time.monotonic())
+        and text(SYS/'class/power_supply/ADP1/online')=='1'
+        and text(SYS/'class/power_supply/BAT0/present')=='1'
+        and not any((RUN/('z423-'+n)/'writer').exists() for n in ('casefan','bayled'))
+        and text(EN)=='N'):
+        return a['time']
+    return None
+def release():
+    marker=STATE/'writer'
+    if marker.exists():
+        EN.write_text('N\n')
+        require(text(EN)=='N','EC write enable still active')
+        marker.unlink()
+def commit():
+    # Recheck immediately before enabling the global EC write switch.
+    services()
+    hardware()
+    require(inspect()=='eligible' and sample() is not None,'preconditions changed')
+    with EC.open('r+b',buffering=0) as f:
+        old=signal.pthread_sigmask(signal.SIG_BLOCK,{signal.SIGTERM,signal.SIGINT,signal.SIGHUP})
+        try:
+            require(os.pread(f.fileno(),1,0x58)==b'\xf0' and text(EN)=='N','EC changed')
+            (STATE/'attempted').touch(exist_ok=False)
+            (STATE/'writer').touch(exist_ok=False)
+            try:
+                EN.write_text('Y\n')
+                require(os.pwrite(f.fileno(),b'\xff',0x58)==1,'short EC write')
+            finally:
+                release()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK,old)
+    time.sleep(0.25)
+    require(supply()==0xff,'supply request not confirmed; no retry')
+    print('0x58 FF verified, write switch released; no further writes')
+def main(apply):
+    hardware()
+    result=inspect()
+    print('0x58 decision:',result)
+    if not apply or result!='eligible':
+        return
+    require(not (STATE/'attempted').exists(),'already attempted this boot')
+    deadline=time.monotonic()+48
+    prev=None
+    while time.monotonic()<deadline:
+        try:
+            t=sample()
+        except FileNotFoundError:
+            t=None
+        if t is not None:
+            if prev is not None and 4<=t-prev<=7:
+                commit()
+                return
+            prev=t
+        time.sleep(0.35)
+    raise RuntimeError('no two stable fan samples with UPS, LED and EC ready; skipped')
